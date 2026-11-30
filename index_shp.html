@@ -4308,10 +4308,17 @@ table.grid{color:var(--ink);background:transparent}table.grid th,table.grid td{b
       ui.shpRun.onclick = async () => {
         if (shpBusy || ui.shpRun.disabled) return;
         const field = String(state.currentField);
-        const layer = state.rxLayer.url;
-        if (!layer || !/^https:\/\//.test(layer)) {
+        // WebMap内のFeatureLayerでは url がFeatureServerルートで、layerIdが別の場合がある。
+        // ExtractDataには必ず /FeatureServer/{layerId} を渡す。
+        const rx = state.rxLayer;
+        const rootUrl = String(rx.url || "").replace(/\/$/, "");
+        const layer = /\/(FeatureServer|MapServer)\/\d+$/i.test(rootUrl)
+          ? rootUrl
+          : rootUrl + "/" + rx.layerId;
+        if (!rootUrl || !Number.isInteger(Number(rx.layerId)) || !/^https:\/\//.test(layer)) {
           setStatus(ui.shpStatus, "有効なフィーチャレイヤーURLがありません。", true); return;
         }
+        console.info("SHP ExtractData input", { layerUrl: layer, layerId: rx.layerId, filter: shpFilter(field) });
         shpBusy = true; shpRefresh(); ui.shpResult.replaceChildren();
         const title = "Prescription_SHP_" + new Date().toISOString().replace(/\D/g, "").slice(0, 14);
         try {
