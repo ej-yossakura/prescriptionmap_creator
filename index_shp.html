@@ -671,6 +671,18 @@ table.grid{color:var(--ink);background:transparent}table.grid th,table.grid td{b
           <div id="shpResult"></div>
         </section>
       </details>
+      <!-- KML feasibility prototype: independent from Shapefile -->
+      <details class="optional-block"><summary>KML出力（Creator向け）</summary>
+        <section class="section" style="display:block!important;padding:12px">
+          <p class="small">選択中の圃場をArcGIS OnlineでKMLに変換します。解析クレジットを消費します。</p>
+          <div id="kmlField" class="info-box">圃場を選択してください。</div>
+          <div id="kmlEstimate" class="info-box">推定クレジット: 圃場選択後に計算します。</div>
+          <div id="kmlPermission" class="small" aria-live="polite"></div>
+          <button id="kmlRun" type="button" class="accent" disabled>KMLを作成</button>
+          <div id="kmlStatus" class="info-box" role="status" aria-live="polite">未実行</div>
+          <div id="kmlResult"></div>
+        </section>
+      </details>
     </aside>
     <button id="panelToggle" class="panel-toggle" type="button" aria-label="操作パネルを閉じる">‹</button>
     <main id="viewDiv"></main>
@@ -885,7 +897,10 @@ table.grid{color:var(--ink);background:transparent}table.grid th,table.grid td{b
         exportStatus: dom("exportStatus"),
         shpField: dom("shpField"), shpRun: dom("shpRun"),
         shpStatus: dom("shpStatus"), shpResult: dom("shpResult"),
-          shpEstimate: dom("shpEstimate"), shpPermission: dom("shpPermission")
+          shpEstimate: dom("shpEstimate"), shpPermission: dom("shpPermission"),
+        kmlField: dom("kmlField"), kmlEstimate: dom("kmlEstimate"),
+        kmlPermission: dom("kmlPermission"), kmlRun: dom("kmlRun"),
+        kmlStatus: dom("kmlStatus"), kmlResult: dom("kmlResult")
       };
 
       const accountTrigger = dom("accountTrigger");
@@ -4449,6 +4464,93 @@ table.grid{color:var(--ink);background:transparent}table.grid th,table.grid td{b
       ui.rxLayerSelect.addEventListener("change", () => setTimeout(shpSyncSelection, 300));
       setInterval(shpSyncSelection, 1200);
       shpSyncSelection();
+
+      // --- KML feasibility prototype (independent UI, same permission and credit rules) ---
+      let kmlBusy = false;
+      function kmlRefresh() {
+        const ready = !!(state.portal && state.rxLayer && state.currentField && state.resolved.fieldId);
+        const allowed = shpHasPermission();
+        ui.kmlField.textContent = ready ? "選択中の圃場: " + state.currentField : "圃場を選択してください。";
+        ui.kmlEstimate.textContent = ui.shpEstimate.textContent;
+        ui.kmlPermission.textContent = ui.shpPermission.textContent.replace("Shapefile出力", "KML出力");
+        ui.kmlRun.disabled = kmlBusy || !ready || !allowed || shpEstimatePending ||
+          !(shpEstimateCount > 0) || shpEstimateKey !== shpSelectionKey();
+      }
+      function kmlLayerUrl(rx) {
+        const root = String(rx.url || "").replace(/\/$/, "");
+        if (!root || !/^https:\/\//i.test(root)) throw new Error("有効なフィーチャレイヤーURLがありません。");
+        if (/\/(FeatureServer|MapServer)\/\d+$/i.test(root)) return root;
+        if (!Number.isInteger(Number(rx.layerId))) throw new Error("レイヤー番号が不明です。");
+        return root + "/" + rx.layerId;
+      }
+      ui.kmlRun.onclick = async () => {
+        kmlRefresh();
+        if (kmlBusy || ui.kmlRun.disabled || !shpHasPermission()) return;
+        const field = String(state.currentField);
+        const layer = state.rxLayer;
+        kmlBusy = true; kmlRefresh(); ui.kmlResult.replaceChildren();
+        const title = "Prescription_KML_" + new Date().toISOString().replace(/\D/g, "").slice(0, 14);
+        try {
+          const inputUrl = kmlLayerUrl(layer);
+          setStatus(ui.kmlStatus, "Extract DataでKMLを生成しています...");
+          const job = await shpJson(shpTask + "/submitJob", {
+            inputLayers: JSON.stringify([{ url: inputUrl, filter: shpFilter(field) }]),
+            dataFormat: "KML", clip: false, simplifyFeatures: false,
+            outputName: JSON.stringify({ itemProperties: { title, tags: "prescription,kml" } })
+          }, true);
+          if (!job.jobId) throw new Error("ジョブIDを取得できませんでした: " + JSON.stringify(job));
+          const jobUrl = shpTask + "/jobs/" + encodeURIComponent(job.jobId);
+          let info;
+          for (let n = 0; n < 120; n++) {
+            await shpPause(2500);
+            info = await shpJson(jobUrl);
+            setStatus(ui.kmlStatus, "処理中: " + info.jobStatus);
+            if (info.jobStatus === "esriJobSucceeded") break;
+            if (["esriJobFailed", "esriJobCancelled", "esriJobTimedOut"].includes(info.jobStatus)) {
+              throw new Error((info.messages || []).map(m => m.description).join(" / ") || info.jobStatus);
+            }
+          }
+          if (!info || info.jobStatus !== "esriJobSucceeded") throw new Error("処理待機がタイムアウトしました。");
+          const result = await shpJson(jobUrl + "/results/contentID");
+          const id = shpItemId(result);
+          if (!id) throw new Error("出力アイテムIDが不明です: " + JSON.stringify(result));
+          const itemLink = document.createElement("a");
+          itemLink.href = CONFIG.portalUrl + "/home/item.html?id=" + encodeURIComponent(id);
+          itemLink.textContent = "ArcGIS Onlineで出力アイテムを開く";
+          itemLink.target = "_blank"; itemLink.rel = "noopener noreferrer";
+          ui.kmlResult.append(itemLink, document.createElement("br"));
+          const btn = document.createElement("button");
+          btn.type = "button"; btn.className = "secondary"; btn.textContent = "KMLをダウンロード";
+          btn.onclick = async () => {
+            btn.disabled = true;
+            try {
+              const data = await esriRequest(CONFIG.portalUrl + "/sharing/rest/content/items/" + id + "/data", { responseType: "blob" });
+              const blob = data.data;
+              if (!(blob instanceof Blob)) throw new Error("KMLデータを取得できませんでした。");
+              // ExtractData's KML result may be .kml or a compressed .kmz.
+              const header = new Uint8Array(await blob.slice(0, 4).arrayBuffer());
+              const zipped = header[0] === 0x50 && header[1] === 0x4b;
+              const extension = zipped ? ".kmz" : ".kml";
+              btn.textContent = (zipped ? "KMZ" : "KML") + "をダウンロード";
+              const objectUrl = URL.createObjectURL(blob);
+              const a = document.createElement("a"); a.href = objectUrl; a.download = title + extension;
+              document.body.append(a); a.click(); a.remove();
+              setTimeout(() => URL.revokeObjectURL(objectUrl), 60000);
+            } catch (e) {
+              setStatus(ui.kmlStatus, "ダウンロードに失敗。アイテム画面から取得してください: " + errorText(e), true);
+            } finally { btn.disabled = false; }
+          };
+          ui.kmlResult.append(btn);
+          setStatus(ui.kmlStatus, "出力完了: " + title);
+        } catch (e) {
+          console.error("KML export", e);
+          setStatus(ui.kmlStatus, "KML出力エラー: " + errorText(e), true);
+        } finally { kmlBusy = false; kmlRefresh(); }
+      };
+      ui.fieldSelect.addEventListener("change", () => setTimeout(kmlRefresh, 0));
+      ui.rxLayerSelect.addEventListener("change", () => setTimeout(kmlRefresh, 300));
+      setInterval(kmlRefresh, 1200);
+      kmlRefresh();
 
 
     });
