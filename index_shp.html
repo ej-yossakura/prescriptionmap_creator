@@ -664,6 +664,8 @@ table.grid{color:var(--ink);background:transparent}table.grid th,table.grid td{b
         <section class="section" style="display:block!important;padding:12px">
           <p class="small">選択中の圃場をArcGIS OnlineでShapefileに変換します。解析クレジットを消費します。</p>
           <div id="shpField" class="info-box">圃場を選択してください。</div>
+            <div id="shpEstimate" class="info-box">推定クレジット: 圃場選択後に計算します。</div>
+            <div id="shpPermission" class="small" aria-live="polite"></div>
           <button id="shpRun" type="button" class="accent" disabled>Shapefileを作成</button>
           <div id="shpStatus" class="info-box" role="status">未実行</div>
           <div id="shpResult"></div>
@@ -882,7 +884,8 @@ table.grid{color:var(--ink);background:transparent}table.grid th,table.grid td{b
         exportBtn: dom("exportBtn"),
         exportStatus: dom("exportStatus"),
         shpField: dom("shpField"), shpRun: dom("shpRun"),
-        shpStatus: dom("shpStatus"), shpResult: dom("shpResult")
+        shpStatus: dom("shpStatus"), shpResult: dom("shpResult"),
+          shpEstimate: dom("shpEstimate"), shpPermission: dom("shpPermission")
       };
 
       const accountTrigger = dom("accountTrigger");
@@ -4278,11 +4281,74 @@ table.grid{color:var(--ink);background:transparent}table.grid th,table.grid td{b
       // --- Shapefile prototype: standard ArcGIS Online ExtractData API ---
       const shpTask = "https://analysis.arcgis.com/arcgis/rest/services/tasks/GPServer/ExtractData";
       let shpBusy = false;
+      let shpEstimateKey = "";
+      let shpEstimateCount = null;
+      let shpEstimatePending = false;
+      let shpEstimateSequence = 0;
+      let shpLastSelection = "";
       const shpPause = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+      function shpHasPermission() {
+        const user = state.portal && state.portal.user;
+        if (!user) return false;
+        // PortalUser.privileges はカスタムロールにも対応。
+        const privileges = Array.isArray(user.privileges) ? user.privileges : [];
+        const needed = [
+          "portal:user:createItem",
+          "portal:publisher:publishFeatures",
+          "premium:user:spatialAnalysis"
+        ];
+        const admin = user.role === "org_admin";
+        const allowedByRole = admin || needed.every(p => privileges.includes(p));
+        // userTypeId が得られる場合は下位タイプを明示的に除外。
+        const raw = user.sourceJSON || {};
+        const type = String(raw.userTypeId || raw.userType || "").toLowerCase();
+        const disallowed = ["mobileworker", "mobileworkerut", "viewer", "viewerut", "editor", "editorut", "contributor", "contributorut"];
+        return allowedByRole && !disallowed.includes(type);
+      }
+
+      function shpSelectionKey() {
+        const user = state.portal && state.portal.user;
+        const layer = state.rxLayer;
+        return [user && user.username || "", layer && layer.url || "", layer && layer.layerId, state.resolved.fieldId || "", state.currentField || ""].join("|");
+      }
+
+      async function shpUpdateEstimate() {
+        const key = shpSelectionKey();
+        const field = state.currentField;
+        const layer = state.rxLayer;
+        const seq = ++shpEstimateSequence;
+        shpEstimateKey = key;
+        shpEstimateCount = null;
+        shpEstimatePending = Boolean(field && layer && state.resolved.fieldId);
+        if (!shpEstimatePending) {
+          ui.shpEstimate.textContent = "推定クレジット: 圃場選択後に計算します。";
+          shpRefresh(); return;
+        }
+        ui.shpEstimate.textContent = "対象件数・推定クレジットを計算中...";
+        shpRefresh();
+        try {
+          // Query APIでは従来のWHERE式を使用（ExtractData用のNプレフィックスは不要）。
+          const count = await layer.queryFeatureCount({ where: fieldWhereClause(field) });
+          if (seq !== shpEstimateSequence || key !== shpSelectionKey()) return;
+          if (!Number.isFinite(count) || count < 0) throw new Error("件数が不正です。");
+          shpEstimateCount = count;
+          ui.shpEstimate.textContent = "対象ポリゴン: " + formatNumber(count) + "件\n推定クレジット: 約" + (count / 1000).toFixed(3) + "（1,000件あたり1クレジットの概算）";
+        } catch (error) {
+          if (seq !== shpEstimateSequence) return;
+          ui.shpEstimate.textContent = "推定クレジットを取得できません: " + errorText(error);
+        } finally {
+          if (seq === shpEstimateSequence) { shpEstimatePending = false; shpRefresh(); }
+        }
+      }
+
       function shpRefresh() {
         const ready = !!(state.portal && state.rxLayer && state.currentField && state.resolved.fieldId);
-        ui.shpRun.disabled = shpBusy || !ready;
+        const allowed = shpHasPermission();
+        ui.shpRun.disabled = shpBusy || !ready || !allowed || shpEstimatePending || !(shpEstimateCount > 0) || shpEstimateKey !== shpSelectionKey();
         ui.shpField.textContent = ready ? "選択中の圃場: " + state.currentField : "圃場を選択してください。";
+        ui.shpPermission.textContent = !state.portal ? "サインインしてください。" :
+          !allowed ? "Shapefile出力にはCreator以上のユーザータイプと、コンテンツ作成・公開・空間解析の権限が必要です。" : "";
       }
       function shpFilter(field) {
         const name = state.resolved.fieldId;
@@ -4306,7 +4372,7 @@ table.grid{color:var(--ink);background:transparent}table.grid th,table.grid td{b
         return null;
       }
       ui.shpRun.onclick = async () => {
-        if (shpBusy || ui.shpRun.disabled) return;
+        if (shpBusy || ui.shpRun.disabled || !shpHasPermission() || !(shpEstimateCount > 0) || shpEstimateKey !== shpSelectionKey()) return;
         const field = String(state.currentField);
         // WebMap内のFeatureLayerでは url がFeatureServerルートで、layerIdが別の場合がある。
         // ExtractDataには必ず /FeatureServer/{layerId} を渡す。
@@ -4369,10 +4435,20 @@ table.grid{color:var(--ink);background:transparent}table.grid th,table.grid td{b
         } catch (e) { console.error(e); setStatus(ui.shpStatus, "Shapefile出力エラー: " + errorText(e), true); }
         finally { shpBusy = false; shpRefresh(); }
       };
-      ui.fieldSelect.addEventListener("change", () => setTimeout(shpRefresh, 0));
-      ui.rxLayerSelect.addEventListener("change", () => setTimeout(shpRefresh, 300));
-      setInterval(shpRefresh, 1500);
-      shpRefresh();
+      // 既存アプリの状態変更を監視し、件数を再計算。処理中の古い応答は破棄する。
+      function shpSyncSelection() {
+        const key = shpSelectionKey();
+        if (key !== shpLastSelection) {
+          shpLastSelection = key;
+          shpUpdateEstimate();
+        } else {
+          shpRefresh();
+        }
+      }
+      ui.fieldSelect.addEventListener("change", () => setTimeout(shpSyncSelection, 0));
+      ui.rxLayerSelect.addEventListener("change", () => setTimeout(shpSyncSelection, 300));
+      setInterval(shpSyncSelection, 1200);
+      shpSyncSelection();
 
 
     });
